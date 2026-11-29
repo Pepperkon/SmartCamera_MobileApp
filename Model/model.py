@@ -12,6 +12,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 
 SFACE_COSINE_THRESHOLD = 0.33
 MIN_FACE_BOX_PX = 60
+NEW_STRANGER_MIN_DET_CONF = 0.78
+
 load_dotenv()
 SERVER_URL = os.environ.get("SERVER_URL")
 
@@ -23,17 +25,26 @@ async def sync_known_faces(app: FastAPI) -> bool:
             templates = await client.get(f"{SERVER_URL}/faces/templates", headers=headers)
             templates.raise_for_status()
 
-            synced = []
+            permanent = []
+            temporary = []
             for item in templates.json():
                 vec = np.array(item["embedding"], dtype=np.float32)
                 norm = np.linalg.norm(vec)
                 if norm > 0:
                     vec = vec / norm
-                synced.append({"user_id": item["user_id"], "embedding": vec})
+                entry = {"user_id": item["user_id"], "embedding": vec}
+                if item.get("is_temporary", False):
+                    temporary.append(entry)
+                else:
+                    permanent.append(entry)
 
-            app.state.known_faces = synced
+            app.state.permanent_faces = permanent
+            app.state.temporary_faces = temporary
             app.state.is_synced = True
-            print(f"[MODEL] Synced {len(synced)} face templates", flush=True)
+            print(
+                f"[MODEL] Synced {len(permanent)} permanent and {len(temporary)} temporary face templates",
+                flush=True,
+            )
         except httpx.HTTPError as e:
             print(f"Error while connecting to the server: {e}", flush=True)
             app.state.is_synced = False
@@ -47,7 +58,8 @@ async def lifespan(app: FastAPI):
     engine.initialize()
     app.state.engine = engine
 
-    app.state.known_faces = []
+    app.state.permanent_faces = []
+    app.state.temporary_faces = []
     app.state.is_synced = False
     await sync_known_faces(app)
 
@@ -59,7 +71,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-def _process_identification(engine: CFaceEngine, contents: bytes, known_faces: list) -> list:
+def _process_identification(
+    engine: CFaceEngine,
+    contents: bytes,
+    permanent_faces: list,
+    temporary_faces: list,
+) -> list:
     detections = engine.detect_and_encode(contents)
 
     if not detections:
@@ -71,10 +88,11 @@ def _process_identification(engine: CFaceEngine, contents: bytes, known_faces: l
         top, right, bottom, left = det["location"]
         box_w = right - left
         box_h = bottom - top
+        det_conf = float(det["det_confidence"])
 
         if box_w < MIN_FACE_BOX_PX or box_h < MIN_FACE_BOX_PX:
             print(
-                f"[MODEL] Skipping tiny box={box_w}x{box_h} det_conf={det['det_confidence']:.3f}",
+                f"[MODEL] Skipping tiny box={box_w}x{box_h} det_conf={det_conf:.3f}",
                 flush=True,
             )
             continue
@@ -85,48 +103,69 @@ def _process_identification(engine: CFaceEngine, contents: bytes, known_faces: l
             unknown_encoding = unknown_encoding / norm
 
         user_id = None
-        best_known_id = None
-        best_sim = None
+        is_temporary_match = False
+        perm_sim_str = "n/a"
         calibrated_conf = 0.0
 
-        if known_faces:
-            known_encodes = np.stack([f["embedding"] for f in known_faces])
-            similarities = np.dot(known_encodes, unknown_encoding)
+        # 1. Comparing to permanent users
+        if permanent_faces:
+            perm_encodes = np.stack([f["embedding"] for f in permanent_faces])
+            perm_sims = np.dot(perm_encodes, unknown_encoding)
 
-            best_match_index = int(np.argmax(similarities))
-            best_sim = float(similarities[best_match_index])
-            best_known_id = known_faces[best_match_index]["user_id"]
+            best_perm_index = int(np.argmax(perm_sims))
+            best_perm_sim = float(perm_sims[best_perm_index])
+            perm_sim_str = f"{best_perm_sim:.3f}"
 
-            if best_sim >= SFACE_COSINE_THRESHOLD:
-                user_id = best_known_id
+            if best_perm_sim >= SFACE_COSINE_THRESHOLD:
+                user_id = permanent_faces[best_perm_index]["user_id"]
                 calibrated_conf = 0.5 + 0.5 * (
-                    (best_sim - SFACE_COSINE_THRESHOLD) / (1.0 - SFACE_COSINE_THRESHOLD)
+                    (best_perm_sim - SFACE_COSINE_THRESHOLD) / (1.0 - SFACE_COSINE_THRESHOLD)
                 )
-            else:
-                clamped_sim = max(0.0, best_sim)
-                calibrated_conf = 0.5 * (clamped_sim / SFACE_COSINE_THRESHOLD)
 
-        sim_str = f"{best_sim:.3f}" if best_sim is not None else "n/a"
+        # 2. Comparing to temporary users
+        temp_sim_str = "n/a"
+        if user_id is None and temporary_faces:
+            temp_encodes = np.stack([f["embedding"] for f in temporary_faces])
+            temp_sims = np.dot(temp_encodes, unknown_encoding)
+
+            best_temp_index = int(np.argmax(temp_sims))
+            best_temp_sim = float(temp_sims[best_temp_index])
+            temp_sim_str = f"{best_temp_sim:.3f}"
+
+            if best_temp_sim >= SFACE_COSINE_THRESHOLD:
+                user_id = temporary_faces[best_temp_index]["user_id"]
+                is_temporary_match = True
+                calibrated_conf = 0.5 + 0.5 * (
+                    (best_temp_sim - SFACE_COSINE_THRESHOLD) / (1.0 - SFACE_COSINE_THRESHOLD)
+                )
+
+        # 3. Additional threshold for unrecognized face
+        if user_id is None and det_conf < NEW_STRANGER_MIN_DET_CONF:
+            print(
+                f"[MODEL] Ignoring low-quality unknown face: det_conf={det_conf:.3f} < {NEW_STRANGER_MIN_DET_CONF}",
+                flush=True,
+            )
+            continue
+
         print(
             f"[MODEL] face={i + 1}/{len(detections)} "
-            f"det_conf={det['det_confidence']:.3f} "
+            f"det_conf={det_conf:.3f} "
             f"box={box_w}x{box_h} "
-            f"norm={norm:.3f} "
-            f"best_sim={sim_str} "
+            f"perm_sim={perm_sim_str} "
+            f"temp_sim={temp_sim_str} "
             f"match_id={user_id} "
-            f"rec_conf={calibrated_conf:.3f}",
+            f"is_temp={is_temporary_match}",
             flush=True,
         )
 
         results.append(
             {
                 "user_id": user_id,
-                "best_known_id": best_known_id,
+                "is_high_quality": det_conf >= NEW_STRANGER_MIN_DET_CONF,
                 "location": det["location"],
                 "encoding": unknown_encoding.tolist(),
                 "confidence": round(calibrated_conf, 4),
-                "det_confidence": round(det["det_confidence"], 4),
-                "best_sim": round(best_sim, 4) if best_sim is not None else None,
+                "det_confidence": round(det_conf, 4),
             }
         )
 
@@ -149,7 +188,8 @@ async def identify(request: Request):
             _process_identification,
             request.app.state.engine,
             contents,
-            request.app.state.known_faces,
+            request.app.state.permanent_faces,
+            request.app.state.temporary_faces,
         )
     except RuntimeError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
@@ -176,7 +216,11 @@ async def sync(request: Request):
     success = await sync_known_faces(request.app)
     if not success:
         raise HTTPException(status_code=503, detail="Synchronization failed")
-    return {"status": "synced", "count": len(request.app.state.known_faces)}
+    return {
+        "status": "synced",
+        "permanent_count": len(request.app.state.permanent_faces),
+        "temporary_count": len(request.app.state.temporary_faces),
+    }
 
 
 if __name__ == "__main__":

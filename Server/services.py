@@ -9,19 +9,7 @@ from auth import INTERNAL_API_KEY
 from database import FaceTemplate
 from fastapi import UploadFile
 from PIL import Image
-from redis.asyncio import Redis
 from sqlmodel.ext.asyncio.session import AsyncSession
-
-
-async def mark_recognised(session_id: str, user_id: int, redis: Redis) -> bool:
-    key = f"session:{session_id}"
-
-    added = await redis.sadd(key, user_id)
-
-    if added:
-        await redis.expire(key, 3600)
-
-    return added == 1
 
 
 # Uploading a captured image

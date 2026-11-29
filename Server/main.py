@@ -237,11 +237,18 @@ async def get_encoding_from_model(
         return None
 
 
-# Making it available for the model to get the embeddings of known users
+# Making it available for the model to get the embeddings of known and temporary users
 async def get_templates(session: AsyncSession) -> list[dict[str, Any]]:
-    statement = select(FaceTemplate).join(User).where(col(User.is_temporary).is_(False))
+    statement = select(FaceTemplate, User).join(User)
     results = (await session.exec(statement)).all()
-    return [{"user_id": f.user_id, "embedding": f.embedding} for f in results]
+    return [
+        {
+            "user_id": template.user_id,
+            "embedding": template.embedding,
+            "is_temporary": user.is_temporary,
+        }
+        for template, user in results
+    ]
 
 
 async def add_suggested_matches(alerts: list[AlertRead], session: AsyncSession) -> None:
@@ -341,18 +348,6 @@ async def get_users(
 async def clear_merged_user_redis_state(user_id: int) -> str | None:
     try:
         await redis.delete(f"cooldown:user:{user_id}")
-
-        async for key in redis.scan_iter(match="session:*:stranger"):
-            stranger_id = await redis.get(key)
-            if stranger_id in (str(user_id).encode(), str(user_id)):
-                await redis.delete(key)
-
-        async for key in redis.scan_iter(match="session:*"):
-            key_name = key.decode() if isinstance(key, bytes) else key
-            if key_name.endswith(":stranger"):
-                continue
-            if await redis.type(key) == b"set":
-                await redis.srem(key, user_id)
     except RedisError as error:
         return f"Redis cleanup failed: {error}"
     return None
@@ -1010,9 +1005,7 @@ async def update_trust_status(
 
 
 @app.post("/recognize", dependencies=[Depends(verify_api_key)])
-async def recognize_face(
-    request: Request, file: UploadFile = File(...), session_id: str = Form(...)
-) -> dict[str, str]:
+async def recognize_face(file: UploadFile = File(...)) -> dict[str, str]:
     contents = await file.read()
 
     if file.content_type and file.content_type not in ALLOWED_CONTENT_TYPES:
@@ -1024,13 +1017,12 @@ async def recognize_face(
             detail=f"File too large. Maximum size is {MAX_FILE_SIZE / (1024 * 1024):.0f}MB",
         )
 
-    print(f"\n[RECOGNIZE] --- New request for session: {session_id} ---")
-
     filename = f"{str(uuid.uuid4())}.jpg"
+    print(f"\n[RECOGNIZE] --- New recognition request: {filename} ---")
 
     await save_image_to_disk(filename, contents)
 
-    await app.state.redis_pool.enqueue_job("process_image_worker", session_id, filename)
+    await app.state.redis_pool.enqueue_job("process_image_worker", filename)
 
     return {"status": "success"}
 
