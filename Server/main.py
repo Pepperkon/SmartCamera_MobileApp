@@ -20,6 +20,7 @@ from database import (
     AlertUserStatus,
     FaceTemplate,
     PushToken,
+    PushTokenDelete,
     PushTokenRegistration,
     User,
     UserMergeRequest,
@@ -46,13 +47,13 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import inspect
-from sqlalchemy.orm import selectinload
 from services import (
     add_user_image_logic,
     notify_model_sync,
     save_image_to_disk,
 )
+from sqlalchemy import inspect
+from sqlalchemy.orm import selectinload
 from sqlmodel import SQLModel, col, delete, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -91,6 +92,14 @@ if not MODEL_URL:
 
 REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
 redis = Redis(host=REDIS_HOST, port=6379)
+
+SERVER_ID_FILE = Path("data/server_id")
+if SERVER_ID_FILE.exists():
+    SERVER_ID = SERVER_ID_FILE.read_text().strip()
+else:
+    SERVER_ID = str(uuid.uuid4())
+    SERVER_ID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SERVER_ID_FILE.write_text(SERVER_ID)
 
 
 async def cleanup_alerts(interval_seconds: int, max_age_hours: int) -> None:
@@ -138,9 +147,7 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         alert_columns = await conn.run_sync(
-            lambda sync_conn: {
-                column["name"] for column in inspect(sync_conn).get_columns("alert")
-            }
+            lambda sync_conn: {column["name"] for column in inspect(sync_conn).get_columns("alert")}
         )
         if "detection_confidence" not in alert_columns:
             await conn.exec_driver_sql("ALTER TABLE alert ADD COLUMN detection_confidence FLOAT")
@@ -239,16 +246,21 @@ async def get_encoding_from_model(
         return None
 
 
-# Making it available for the model to get the embeddings of known users
+# Making it available for the model to get the embeddings of known and temporary users
 async def get_templates(session: AsyncSession) -> list[dict[str, Any]]:
-    statement = select(FaceTemplate).join(User).where(User.is_temporary.is_(False))
+    statement = select(FaceTemplate, User).join(User)
     results = (await session.exec(statement)).all()
-    return [{"user_id": f.user_id, "embedding": f.embedding} for f in results]
+    return [
+        {
+            "user_id": template.user_id,
+            "embedding": template.embedding,
+            "is_temporary": user.is_temporary,
+        }
+        for template, user in results
+    ]
 
 
-async def add_suggested_matches(
-    alerts: list[AlertRead], session: AsyncSession
-) -> None:
+async def add_suggested_matches(alerts: list[AlertRead], session: AsyncSession) -> None:
     templates = (
         await session.exec(
             select(FaceTemplate, User.name)
@@ -277,7 +289,7 @@ async def add_suggested_matches(
             vector = template.embedding
             if len(vector) != len(embedding):
                 continue
-            dot = math.fsum(left * right for left, right in zip(embedding, vector))
+            dot = math.fsum(left * right for left, right in zip(embedding, vector, strict=True))
             left_norm = math.sqrt(math.fsum(value * value for value in embedding))
             right_norm = math.sqrt(math.fsum(value * value for value in vector))
             if left_norm == 0 or right_norm == 0:
@@ -293,9 +305,7 @@ async def add_suggested_matches(
         if not best_by_user:
             continue
 
-        user_id, (similarity, name) = max(
-            best_by_user.items(), key=lambda item: item[1][0]
-        )
+        user_id, (similarity, name) = max(best_by_user.items(), key=lambda item: item[1][0])
         if 0.22 <= similarity < 0.33:
             alert.suggested_match = {
                 "user_id": user_id,
@@ -304,6 +314,11 @@ async def add_suggested_matches(
                 "similarity": round(similarity, 4),
                 "is_permanent": True,
             }
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok", "server_id": SERVER_ID}
 
 
 @app.get("/faces/templates", dependencies=[Depends(verify_api_key)])
@@ -347,18 +362,6 @@ async def get_users(
 async def clear_merged_user_redis_state(user_id: int) -> str | None:
     try:
         await redis.delete(f"cooldown:user:{user_id}")
-
-        async for key in redis.scan_iter(match="session:*:stranger"):
-            stranger_id = await redis.get(key)
-            if stranger_id in (str(user_id).encode(), str(user_id)):
-                await redis.delete(key)
-
-        async for key in redis.scan_iter(match="session:*"):
-            key_name = key.decode() if isinstance(key, bytes) else key
-            if key_name.endswith(":stranger"):
-                continue
-            if await redis.type(key) == b"set":
-                await redis.srem(key, user_id)
     except RedisError as error:
         return f"Redis cleanup failed: {error}"
     return None
@@ -389,9 +392,7 @@ async def merge_users(
         )
     ).all()
     source_alerts = (
-        await session.exec(
-            select(Alert).where(Alert.recognised_user_id == payload.source_user_id)
-        )
+        await session.exec(select(Alert).where(Alert.recognised_user_id == payload.source_user_id))
     ).all()
 
     source_dir = Path(f"data/images/users/{payload.source_user_id}")
@@ -661,11 +662,7 @@ async def get_user(user_id: int, session: AsyncSession = Depends(get_session)):
             alert_reads.append(alert_read)
         await add_suggested_matches(alert_reads, session)
         user_read.suggested_match = next(
-            (
-                alert.suggested_match
-                for alert in alert_reads
-                if alert.suggested_match is not None
-            ),
+            (alert.suggested_match for alert in alert_reads if alert.suggested_match is not None),
             None,
         )
     return user_read
@@ -737,7 +734,7 @@ async def register_push_token(
 
 @app.delete("/push-tokens")
 async def unregister_push_token(
-    registration: PushTokenRegistration,
+    registration: PushTokenDelete,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
     await session.exec(delete(PushToken).where(PushToken.token == registration.token.strip()))
@@ -762,7 +759,11 @@ async def send_alert_pushes(
             "sound": "default",
             "channelId": "alerts",
             "priority": "high",
-            "data": {"type": "new_alert", "alertId": alert.get("id")},
+            "data": {
+                "type": "new_alert",
+                "alertId": alert.get("id"),
+                "serverId": SERVER_ID,
+            },
         }
         for push_token in push_tokens
     ]
@@ -831,7 +832,9 @@ async def broadcast_alert(
 ):
     await manager.broadcast(payload)
     if payload.get("type") == "new_alert":
-        await send_alert_pushes(payload.get("alert", {}), session, app.state.client)
+        alert = payload.get("alert", {})
+        if not alert.get("recognised_user_is_trusted"):
+            await send_alert_pushes(alert, session, app.state.client)
     return {"status": "ok"}
 
 
@@ -1022,9 +1025,7 @@ async def update_trust_status(
 
 
 @app.post("/recognize", dependencies=[Depends(verify_api_key)])
-async def recognize_face(
-    request: Request, file: UploadFile = File(...), session_id: str = Form(...)
-) -> dict[str, str]:
+async def recognize_face(file: UploadFile = File(...)) -> dict[str, str]:
     contents = await file.read()
 
     if file.content_type and file.content_type not in ALLOWED_CONTENT_TYPES:
@@ -1036,13 +1037,12 @@ async def recognize_face(
             detail=f"File too large. Maximum size is {MAX_FILE_SIZE / (1024 * 1024):.0f}MB",
         )
 
-    print(f"\n[RECOGNIZE] --- New request for session: {session_id} ---")
-
     filename = f"{str(uuid.uuid4())}.jpg"
+    print(f"\n[RECOGNIZE] --- New recognition request: {filename} ---")
 
     await save_image_to_disk(filename, contents)
 
-    await app.state.redis_pool.enqueue_job("process_image_worker", session_id, filename)
+    await app.state.redis_pool.enqueue_job("process_image_worker", filename)
 
     return {"status": "success"}
 

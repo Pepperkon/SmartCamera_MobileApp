@@ -34,11 +34,17 @@ export default function SettingsScreen() {
   };
 
   const handleSave = async () => {
-    const saved = await updateServerIp(inputIp);
-    setInputIp(saved);
+    setTesting(true);
+    setStatus(null);
+    const result = await updateServerIp(inputIp);
+    setTesting(false);
+
+    if (result.ok) {
+      setInputIp(result.ip);
+    }
     setStatus({
-      ok: true,
-      message: `Server IP saved (${saved})`,
+      ok: result.ok,
+      message: result.message,
     });
   };
 

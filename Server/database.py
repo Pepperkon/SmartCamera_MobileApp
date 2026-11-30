@@ -74,6 +74,10 @@ class PushTokenRegistration(SQLModel):
     platform: Literal["android", "ios"]
 
 
+class PushTokenDelete(SQLModel):
+    token: str
+
+
 class PushToken(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     token: str = Field(unique=True, index=True)
