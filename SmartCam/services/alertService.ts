@@ -59,23 +59,23 @@ export const deleteAlertFromCache = async (id: string) => {
 };
 
 export const deleteAlert = async (id: string) => {
-  try {
-    const response = await fetch(`${API_URL}/alerts/${id}`, {
-      method: "DELETE",
-    });
+  if (!API_URL) throw new Error("Server not configured");
 
-    if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.detail || "Error");
-    }
+  const response = await fetch(`${API_URL}/alerts/${id}`, {
+    method: "DELETE",
+  });
 
-    return await response.json();
-  } catch (e) {
-    throw e;
+  if (!response.ok) {
+    const errorData = await response.json();
+    throw new Error(errorData.detail || "Error");
   }
+
+  return await response.json();
 };
 
 export const fetchAlerts = async (): Promise<AlertItem[]> => {
+  if (!API_URL) return [];
+
   try {
     const response = await fetch(`${API_URL}/alerts`);
     if (!response.ok) throw new Error("Problem z połączeniem");
@@ -87,6 +87,8 @@ export const fetchAlerts = async (): Promise<AlertItem[]> => {
 };
 
 export const markAsReadOnServer = async (id: string) => {
+  if (!API_URL) return;
+
   try {
     await fetch(`${API_URL}/alerts/${id}/read`, {
       method: "POST",

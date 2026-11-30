@@ -20,6 +20,7 @@ from database import (
     AlertUserStatus,
     FaceTemplate,
     PushToken,
+    PushTokenDelete,
     PushTokenRegistration,
     User,
     UserMergeRequest,
@@ -91,6 +92,14 @@ if not MODEL_URL:
 
 REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
 redis = Redis(host=REDIS_HOST, port=6379)
+
+SERVER_ID_FILE = Path("data/server_id")
+if SERVER_ID_FILE.exists():
+    SERVER_ID = SERVER_ID_FILE.read_text().strip()
+else:
+    SERVER_ID = str(uuid.uuid4())
+    SERVER_ID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SERVER_ID_FILE.write_text(SERVER_ID)
 
 
 async def cleanup_alerts(interval_seconds: int, max_age_hours: int) -> None:
@@ -305,6 +314,11 @@ async def add_suggested_matches(alerts: list[AlertRead], session: AsyncSession) 
                 "similarity": round(similarity, 4),
                 "is_permanent": True,
             }
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok", "server_id": SERVER_ID}
 
 
 @app.get("/faces/templates", dependencies=[Depends(verify_api_key)])
@@ -720,7 +734,7 @@ async def register_push_token(
 
 @app.delete("/push-tokens")
 async def unregister_push_token(
-    registration: PushTokenRegistration,
+    registration: PushTokenDelete,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
     await session.exec(delete(PushToken).where(PushToken.token == registration.token.strip()))
@@ -745,7 +759,11 @@ async def send_alert_pushes(
             "sound": "default",
             "channelId": "alerts",
             "priority": "high",
-            "data": {"type": "new_alert", "alertId": alert.get("id")},
+            "data": {
+                "type": "new_alert",
+                "alertId": alert.get("id"),
+                "serverId": SERVER_ID,
+            },
         }
         for push_token in push_tokens
     ]
@@ -814,7 +832,9 @@ async def broadcast_alert(
 ):
     await manager.broadcast(payload)
     if payload.get("type") == "new_alert":
-        await send_alert_pushes(payload.get("alert", {}), session, app.state.client)
+        alert = payload.get("alert", {})
+        if not alert.get("recognised_user_is_trusted"):
+            await send_alert_pushes(alert, session, app.state.client)
     return {"status": "ok"}
 
 

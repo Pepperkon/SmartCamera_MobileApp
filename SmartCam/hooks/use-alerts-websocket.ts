@@ -10,6 +10,8 @@ export const useAlertsWebSocket = (
   const { wsUrl } = useServer();
 
   useEffect(() => {
+    if (!wsUrl) return;
+
     const ws = new WebSocket(`${wsUrl}/ws/alerts`);
 
     ws.onopen = () => {

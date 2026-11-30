@@ -18,6 +18,12 @@ services:
       - REDIS_HOST=redis
       - MODEL_URL=${MODEL_URL:-http://model:8001}
       - INTERNAL_API_KEY=${INTERNAL_API_KEY}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     depends_on:
       - redis
 
@@ -35,7 +41,8 @@ services:
       - MODEL_URL=${MODEL_URL:-http://model:8001}
       - INTERNAL_API_KEY=${INTERNAL_API_KEY}
     depends_on:
-      - redis
+      server-api:
+        condition: service_healthy
 
   model:
     build: ./Model
@@ -59,7 +66,8 @@ services:
     volumes:
       - ./Camera/test_images:/app/test_images:z
     depends_on:
-      - server-api
+      server-api:
+        condition: service_healthy
 
   camera-pi:
     build: ./Camera
