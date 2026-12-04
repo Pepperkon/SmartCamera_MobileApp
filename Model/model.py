@@ -13,41 +13,56 @@ from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 SFACE_COSINE_THRESHOLD = 0.33
 MIN_FACE_BOX_PX = 60
 NEW_STRANGER_MIN_DET_CONF = 0.78
+EMBEDDING_DIM = 128
 
 load_dotenv()
 SERVER_URL = os.environ.get("SERVER_URL")
+MODEL_NUM_THREADS = int(os.environ.get("MODEL_NUM_THREADS", "0"))
+
+FaceGallery = tuple[np.ndarray, list[int]]
+
+
+def _build_gallery(entries: list[tuple[int, np.ndarray]]) -> FaceGallery:
+    if not entries:
+        return np.empty((0, EMBEDDING_DIM), dtype=np.float32), []
+    user_ids = [uid for uid, _ in entries]
+    matrix = np.ascontiguousarray(np.stack([vec for _, vec in entries]), dtype=np.float32)
+    return matrix, user_ids
 
 
 async def sync_known_faces(app: FastAPI) -> bool:
-    async with httpx.AsyncClient() as client:
-        try:
-            headers = {"X-Internal-Token": INTERNAL_API_KEY}
-            templates = await client.get(f"{SERVER_URL}/faces/templates", headers=headers)
-            templates.raise_for_status()
+    client: httpx.AsyncClient = app.state.http_client
+    try:
+        headers = {"X-Internal-Token": INTERNAL_API_KEY}
+        response = await client.get(f"{SERVER_URL}/faces/templates", headers=headers)
+        response.raise_for_status()
 
-            permanent = []
-            temporary = []
-            for item in templates.json():
-                vec = np.array(item["embedding"], dtype=np.float32)
-                norm = np.linalg.norm(vec)
-                if norm > 0:
-                    vec = vec / norm
-                entry = {"user_id": item["user_id"], "embedding": vec}
-                if item.get("is_temporary", False):
-                    temporary.append(entry)
-                else:
-                    permanent.append(entry)
+        permanent_entries: list[tuple[int, np.ndarray]] = []
+        temporary_entries: list[tuple[int, np.ndarray]] = []
 
-            app.state.permanent_faces = permanent
-            app.state.temporary_faces = temporary
-            app.state.is_synced = True
-            print(
-                f"[MODEL] Synced {len(permanent)} permanent and {len(temporary)} temporary face templates",
-                flush=True,
-            )
-        except httpx.HTTPError as e:
-            print(f"Error while connecting to the server: {e}", flush=True)
-            app.state.is_synced = False
+        for item in response.json():
+            vec = np.asarray(item["embedding"], dtype=np.float32)
+            norm = float(np.linalg.norm(vec))
+            if norm == 0.0:
+                continue
+            normalized_vec = vec / norm
+            user_id = int(item["user_id"])
+            if item.get("is_temporary", False):
+                temporary_entries.append((user_id, normalized_vec))
+            else:
+                permanent_entries.append((user_id, normalized_vec))
+
+        app.state.perm_faces = _build_gallery(permanent_entries)
+        app.state.temp_faces = _build_gallery(temporary_entries)
+        app.state.is_synced = True
+        print(
+            f"[MODEL] Synced {len(permanent_entries)} permanent and "
+            f"{len(temporary_entries)} temporary face templates",
+            flush=True,
+        )
+    except httpx.HTTPError as e:
+        print(f"Error while connecting to the server: {e}", flush=True)
+        app.state.is_synced = False
 
     return app.state.is_synced
 
@@ -55,16 +70,19 @@ async def sync_known_faces(app: FastAPI) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     engine = CFaceEngine()
-    engine.initialize()
+    engine.initialize(num_threads=MODEL_NUM_THREADS)
     app.state.engine = engine
+    app.state.http_client = httpx.AsyncClient(timeout=10.0)
 
-    app.state.permanent_faces = []
-    app.state.temporary_faces = []
+    empty_gallery = _build_gallery([])
+    app.state.perm_faces = empty_gallery
+    app.state.temp_faces = empty_gallery
     app.state.is_synced = False
     await sync_known_faces(app)
 
     yield
 
+    await app.state.http_client.aclose()
     app.state.engine.shutdown()
 
 
@@ -74,14 +92,17 @@ app = FastAPI(lifespan=lifespan)
 def _process_identification(
     engine: CFaceEngine,
     contents: bytes,
-    permanent_faces: list,
-    temporary_faces: list,
-) -> list:
+    perm_faces: FaceGallery,
+    temp_faces: FaceGallery,
+) -> list[dict]:
     detections = engine.detect_and_encode(contents)
 
     if not detections:
         print("[MODEL] det_count=0 (no face above score_thresh)", flush=True)
         return []
+
+    perm_matrix, perm_user_ids = perm_faces
+    temp_matrix, temp_user_ids = temp_faces
 
     results = []
     for i, det in enumerate(detections):
@@ -99,7 +120,7 @@ def _process_identification(
 
         unknown_encoding = det["encoding"]
         norm = float(np.linalg.norm(unknown_encoding))
-        if norm > 0:
+        if norm > 0.0:
             unknown_encoding = unknown_encoding / norm
 
         user_id = None
@@ -108,32 +129,28 @@ def _process_identification(
         calibrated_conf = 0.0
 
         # 1. Comparing to permanent users
-        if permanent_faces:
-            perm_encodes = np.stack([f["embedding"] for f in permanent_faces])
-            perm_sims = np.dot(perm_encodes, unknown_encoding)
-
+        if perm_matrix.shape[0] > 0:
+            perm_sims = perm_matrix @ unknown_encoding
             best_perm_index = int(np.argmax(perm_sims))
             best_perm_sim = float(perm_sims[best_perm_index])
             perm_sim_str = f"{best_perm_sim:.3f}"
 
             if best_perm_sim >= SFACE_COSINE_THRESHOLD:
-                user_id = permanent_faces[best_perm_index]["user_id"]
+                user_id = perm_user_ids[best_perm_index]
                 calibrated_conf = 0.5 + 0.5 * (
                     (best_perm_sim - SFACE_COSINE_THRESHOLD) / (1.0 - SFACE_COSINE_THRESHOLD)
                 )
 
         # 2. Comparing to temporary users
         temp_sim_str = "n/a"
-        if user_id is None and temporary_faces:
-            temp_encodes = np.stack([f["embedding"] for f in temporary_faces])
-            temp_sims = np.dot(temp_encodes, unknown_encoding)
-
+        if user_id is None and temp_matrix.shape[0] > 0:
+            temp_sims = temp_matrix @ unknown_encoding
             best_temp_index = int(np.argmax(temp_sims))
             best_temp_sim = float(temp_sims[best_temp_index])
             temp_sim_str = f"{best_temp_sim:.3f}"
 
             if best_temp_sim >= SFACE_COSINE_THRESHOLD:
-                user_id = temporary_faces[best_temp_index]["user_id"]
+                user_id = temp_user_ids[best_temp_index]
                 is_temporary_match = True
                 calibrated_conf = 0.5 + 0.5 * (
                     (best_temp_sim - SFACE_COSINE_THRESHOLD) / (1.0 - SFACE_COSINE_THRESHOLD)
@@ -188,8 +205,8 @@ async def identify(request: Request):
             _process_identification,
             request.app.state.engine,
             contents,
-            request.app.state.permanent_faces,
-            request.app.state.temporary_faces,
+            request.app.state.perm_faces,
+            request.app.state.temp_faces,
         )
     except RuntimeError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
@@ -218,8 +235,8 @@ async def sync(request: Request):
         raise HTTPException(status_code=503, detail="Synchronization failed")
     return {
         "status": "synced",
-        "permanent_count": len(request.app.state.permanent_faces),
-        "temporary_count": len(request.app.state.temporary_faces),
+        "permanent_count": len(request.app.state.perm_faces[1]),
+        "temporary_count": len(request.app.state.temp_faces[1]),
     }
 
 

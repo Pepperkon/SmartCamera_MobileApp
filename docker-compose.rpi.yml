@@ -1,0 +1,17 @@
+x-rpi-system: &rpi-system
+  cpuset: "0"
+
+services:
+  redis: *rpi-system
+  server-api: *rpi-system
+  server-worker: *rpi-system
+  camera-sim: *rpi-system
+  camera-pi: *rpi-system
+
+  model:
+    cpuset: "1-3"
+    environment:
+      - MODEL_NUM_THREADS=3
+      - OMP_PROC_BIND=TRUE
+      - OMP_PLACES=cores
+      - OMP_WAIT_POLICY=ACTIVE

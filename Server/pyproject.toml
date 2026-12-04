@@ -11,6 +11,7 @@ dependencies = [
     "dotenv>=0.9.9",
     "fastapi>=0.136.0",
     "httpx>=0.28.1",
+    "numpy>=2.5.5",
     "pillow>=12.2.0",
     "python-multipart>=0.0.26",
     "redis>=8.0.0",

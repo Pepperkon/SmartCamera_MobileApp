@@ -12,12 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-dev \
     git \
     make \
-    && git clone https://github.com/joan2937/lg.git /tmp/lg \
-    && cd /tmp/lg \
-    && make \
-    && make install \
-    && rm -rf /tmp/lg \
-    && rm -rf /var/lib/apt/lists/*
+    && git clone --depth 1 https://github.com/joan2937/lg.git /tmp/lg \
+    && make -C /tmp/lg \
+    && make -C /tmp/lg install \
+    && rm -rf /tmp/lg /var/lib/apt/lists/*
 
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -36,7 +34,9 @@ COPY --from=builder /usr/local/lib/liblgpio* /usr/local/lib/
 RUN ldconfig
 
 COPY --from=builder /app /app
-COPY --from=builder /app/.venv /app/.venv
 
-ENV PATH="/app/.venv/bin:$PATH"
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
 CMD ["/app/.venv/bin/python", "movement_det.py"]

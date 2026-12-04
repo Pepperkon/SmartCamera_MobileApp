@@ -3,7 +3,14 @@ name: Build and Publish Artifacts
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
   workflow_dispatch:
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
@@ -14,6 +21,7 @@ jobs:
       packages: write
 
     strategy:
+      fail-fast: false
       matrix:
         module: [Server, Model, Camera]
 
@@ -51,8 +59,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.module }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.module }}
 
   build-android-apk:
     name: Build Android Release APK
