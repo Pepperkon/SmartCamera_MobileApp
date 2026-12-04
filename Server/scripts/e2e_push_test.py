@@ -135,7 +135,9 @@ async def run_push_e2e_test(
                 await asyncio.sleep(interval_s)
 
     print("\n=== SINGLE-FRAME PUSH DISPATCH SUMMARY ===")
-    print(f"Trials completed:       {len(backend_ready_times_ms)}/{len(images)} (skipped={skipped})")
+    print(
+        f"Trials completed:       {len(backend_ready_times_ms)}/{len(images)} (skipped={skipped})"
+    )
     if backend_ready_times_ms:
         print(f"Avg HTTP ingest time:   {statistics.mean(ingest_times_ms):.1f} ms")
         print(
