@@ -40,6 +40,7 @@ async def worker_ctx(isolate_state: FakeAsyncRedis) -> AsyncGenerator[dict[str, 
         yield {
             "client": http_client,
             "model_url": "http://test-model:8001",
+            "server_url": "http://test-server:8000",
             "redis": isolate_state,
         }
 

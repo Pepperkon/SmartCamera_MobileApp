@@ -65,7 +65,9 @@ async def _broadcast_alert(
 async def process_image_worker(ctx: dict, filename: str) -> None:
     client: httpx.AsyncClient = ctx["client"]
     model_url: str = ctx["model_url"]
-    server_url: str = ctx["server_url"]
+    server_url: str = ctx.get("server_url") or os.environ.get(
+        "SERVER_URL", "http://server-api:8000"
+    )
     redis: Redis = ctx["redis"]
 
     path = Path(f"data/images/captured/{filename}")

@@ -15,6 +15,7 @@ if str(SERVER_DIR) not in sys.path:
 _TEST_TMP_DIR = Path(tempfile.mkdtemp(prefix="smartcam_pytest_"))
 os.chdir(_TEST_TMP_DIR)
 os.environ["MODEL_URL"] = "http://test-model:8001"
+os.environ["SERVER_URL"] = "http://test-server:8000"
 os.environ["INTERNAL_API_KEY"] = "test-secret-key"
 
 import httpx  # noqa: E402
