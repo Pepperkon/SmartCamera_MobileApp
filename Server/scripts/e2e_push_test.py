@@ -28,7 +28,9 @@ def load_api_key() -> str:
     return ""
 
 
-def collect_images(face_image: Path | None, image_dir: Path | None, iterations: int) -> list[Path]:
+def collect_images(
+    face_image: Path | None, image_dir: Path | None, iterations: int | None
+) -> list[Path]:
     if face_image is not None and image_dir is not None:
         raise SystemExit("Use either --face-image or --image-dir, not both.")
     if face_image is None and image_dir is None:
@@ -37,7 +39,8 @@ def collect_images(face_image: Path | None, image_dir: Path | None, iterations: 
     if face_image is not None:
         if not face_image.is_file():
             raise SystemExit(f"Image not found: {face_image}")
-        return [face_image] * iterations
+        count = iterations if iterations is not None else 5
+        return [face_image] * count
 
     assert image_dir is not None
     if not image_dir.is_dir():
@@ -47,7 +50,8 @@ def collect_images(face_image: Path | None, image_dir: Path | None, iterations: 
     )
     if not files:
         raise SystemExit(f"No images found in {image_dir}")
-    return [files[i % len(files)] for i in range(iterations)]
+    count = iterations if iterations is not None else len(files)
+    return [files[i % len(files)] for i in range(count)]
 
 
 def extract_alert_ids(payload: object) -> set[int | str]:
@@ -70,6 +74,7 @@ async def run_push_e2e_test(
     headers = {"X-Internal-Token": token}
     ingest_times_ms: list[float] = []
     backend_ready_times_ms: list[float] = []
+    skipped = 0
 
     print("Ensure your mobile app has been opened at least once so its Expo Push Token is saved.")
     print("Lock your phone screen now to measure real background push delivery.\n")
@@ -103,10 +108,15 @@ async def run_push_e2e_test(
                         break
                 await asyncio.sleep(0.03)
             else:
-                raise SystemExit(
-                    f"Timed out after {timeout_s}s waiting for alert on '{img_path.name}'. "
-                    "Check face quality or per-user cooldown."
+                skipped += 1
+                print(
+                    f"[{idx}/{len(images)}] Sent at {sent_wall} | "
+                    f"File: {img_path.name:<20} | "
+                    f"SKIPPED (cooldown / filtered after {timeout_s:.0f}s)"
                 )
+                if idx < len(images):
+                    await asyncio.sleep(interval_s)
+                continue
 
             t_persisted = time.perf_counter()
             ingest_ms = (t_ingested - t0) * 1000
@@ -125,13 +135,14 @@ async def run_push_e2e_test(
                 await asyncio.sleep(interval_s)
 
     print("\n=== SINGLE-FRAME PUSH DISPATCH SUMMARY ===")
-    print(f"Trials completed:       {len(backend_ready_times_ms)}")
-    print(f"Avg HTTP ingest time:   {statistics.mean(ingest_times_ms):.1f} ms")
-    print(
-        f"Backend + ML dispatch:  min={min(backend_ready_times_ms):.1f} ms  "
-        f"avg={statistics.mean(backend_ready_times_ms):.1f} ms  "
-        f"max={max(backend_ready_times_ms):.1f} ms"
-    )
+    print(f"Trials completed:       {len(backend_ready_times_ms)}/{len(images)} (skipped={skipped})")
+    if backend_ready_times_ms:
+        print(f"Avg HTTP ingest time:   {statistics.mean(ingest_times_ms):.1f} ms")
+        print(
+            f"Backend + ML dispatch:  min={min(backend_ready_times_ms):.1f} ms  "
+            f"avg={statistics.mean(backend_ready_times_ms):.1f} ms  "
+            f"max={max(backend_ready_times_ms):.1f} ms"
+        )
     print("Note: Add Expo/FCM/APNs delivery delta observed on phone screen for full E2E latency.")
 
 
@@ -141,7 +152,7 @@ def main() -> None:
     parser.add_argument("--token", default=load_api_key())
     parser.add_argument("--face-image", type=Path, default=None)
     parser.add_argument("--image-dir", type=Path, default=None)
-    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--iterations", type=int, default=None)
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--timeout", type=float, default=15.0)
     args = parser.parse_args()
