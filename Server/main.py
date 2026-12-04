@@ -1,6 +1,5 @@
 import asyncio
 import io
-import math
 import os
 import re
 import shutil
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 from arq import create_pool
 from arq.connections import RedisSettings
 from auth import INTERNAL_API_KEY, verify_api_key
@@ -31,6 +31,7 @@ from database import (
 )
 from dotenv import load_dotenv
 from fastapi import (
+    BackgroundTasks,
     Depends,
     FastAPI,
     File,
@@ -261,6 +262,17 @@ async def get_templates(session: AsyncSession) -> list[dict[str, Any]]:
 
 
 async def add_suggested_matches(alerts: list[AlertRead], session: AsyncSession) -> None:
+    candidate_alerts = [
+        a
+        for a in alerts
+        if a.recognised_user_is_temporary is True
+        and a.embedding is not None
+        and a.detection_confidence is not None
+        and a.detection_confidence >= 0.78
+    ]
+    if not candidate_alerts:
+        return
+
     templates = (
         await session.exec(
             select(FaceTemplate, User.name)
@@ -269,49 +281,48 @@ async def add_suggested_matches(alerts: list[AlertRead], session: AsyncSession) 
             .order_by(FaceTemplate.id)
         )
     ).all()
+    if not templates:
+        return
 
-    for alert in alerts:
-        embedding = alert.embedding
-        if (
-            alert.recognised_user_is_temporary is not True
-            or embedding is None
-            or alert.detection_confidence is None
-            or alert.detection_confidence < 0.78
-        ):
+    valid_templates = []
+    avatar_paths: dict[int, str] = {}
+    user_names: dict[int, str] = {}
+    for template, name in templates:
+        if template.user_id is None:
+            continue
+        vec = np.asarray(template.embedding, dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm == 0.0:
+            continue
+        avatar_paths.setdefault(template.user_id, template.filepath)
+        user_names[template.user_id] = name
+        valid_templates.append((template.user_id, vec / norm))
+
+    if not valid_templates:
+        return
+
+    template_user_ids = [uid for uid, _ in valid_templates]
+    template_matrix = np.stack([vec for _, vec in valid_templates])
+
+    for alert in candidate_alerts:
+        emb = np.asarray(alert.embedding, dtype=np.float32)
+        emb_norm = float(np.linalg.norm(emb))
+        if emb_norm == 0.0 or emb.shape[0] != template_matrix.shape[1]:
             continue
 
-        best_by_user: dict[int, tuple[float, str]] = {}
-        avatar_paths: dict[int, str] = {}
-        for template, name in templates:
-            if template.user_id is None:
-                continue
-            avatar_paths.setdefault(template.user_id, template.filepath)
-            vector = template.embedding
-            if len(vector) != len(embedding):
-                continue
-            dot = math.fsum(left * right for left, right in zip(embedding, vector, strict=True))
-            left_norm = math.sqrt(math.fsum(value * value for value in embedding))
-            right_norm = math.sqrt(math.fsum(value * value for value in vector))
-            if left_norm == 0 or right_norm == 0:
-                continue
-            similarity = dot / (left_norm * right_norm)
-            current = best_by_user.get(template.user_id)
-            if current is None or similarity > current[0]:
-                best_by_user[template.user_id] = (
-                    similarity,
-                    name,
-                )
+        sims = template_matrix @ (emb / emb_norm)
+        best_by_user: dict[int, float] = {}
+        for uid, sim in zip(template_user_ids, sims.tolist(), strict=True):
+            if sim > best_by_user.get(uid, -1.0):
+                best_by_user[uid] = sim
 
-        if not best_by_user:
-            continue
-
-        user_id, (similarity, name) = max(best_by_user.items(), key=lambda item: item[1][0])
-        if 0.22 <= similarity < 0.33:
+        best_uid, best_sim = max(best_by_user.items(), key=lambda item: item[1])
+        if 0.22 <= best_sim < 0.33:
             alert.suggested_match = {
-                "user_id": user_id,
-                "name": name,
-                "avatar_url": f"/data/images/users/{user_id}/{avatar_paths[user_id]}",
-                "similarity": round(similarity, 4),
+                "user_id": best_uid,
+                "name": user_names[best_uid],
+                "avatar_url": f"/data/images/users/{best_uid}/{avatar_paths[best_uid]}",
+                "similarity": round(best_sim, 4),
                 "is_permanent": True,
             }
 
@@ -828,14 +839,19 @@ async def send_alert_pushes(
 @app.post("/internal/broadcast", dependencies=[Depends(verify_api_key)])
 async def broadcast_alert(
     payload: dict[str, Any],
-    session: AsyncSession = Depends(get_session),
+    background_tasks: BackgroundTasks,
 ):
     await manager.broadcast(payload)
     if payload.get("type") == "new_alert":
         alert = payload.get("alert", {})
         if not alert.get("recognised_user_is_trusted"):
-            await send_alert_pushes(alert, session, app.state.client)
+            background_tasks.add_task(_send_push_bg, alert)
     return {"status": "ok"}
+
+
+async def _send_push_bg(alert: dict[str, Any]) -> None:
+    async with async_session_maker() as session:
+        await send_alert_pushes(alert, session, app.state.client)
 
 
 # Checking alert's status from New to Read

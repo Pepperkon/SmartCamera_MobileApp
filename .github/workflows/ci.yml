@@ -51,6 +51,11 @@ jobs:
             --ignore-vuln PYSEC-2026-3447 \
             --ignore-vuln GHSA-xmj3-9gf7-h52w
 
+      - name: Run Backend Tests (pytest)
+        if: matrix.folder == 'Server'
+        working-directory: Server
+        run: uv run pytest -v
+
   # ----------------------------------------------------
   # 2. React Native Module (SmartCam)
   # ----------------------------------------------------

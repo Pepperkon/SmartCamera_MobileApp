@@ -17,8 +17,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.13-slim
 
-WORKDIR /app
-COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /app /app
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/data \
+    && chown -R appuser:appuser /app
 
-ENV PATH="/app/.venv/bin:$PATH"
+WORKDIR /app
+COPY --from=builder --chown=appuser:appuser /app /app
+
+USER appuser
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+CMD ["python", "main.py"]

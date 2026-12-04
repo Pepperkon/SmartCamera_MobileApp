@@ -86,8 +86,10 @@ class CFaceEngine:
         if not image_bytes:
             raise ValueError("Empty image buffer")
 
-        buf_len = len(image_bytes)
-        c_buf = (ctypes.c_ubyte * buf_len).from_buffer_copy(image_bytes)
+        # Zero-copy view over immutable JPEG bytes passed directly to C
+        buf_view = np.frombuffer(image_bytes, dtype=np.uint8)
+        c_buf = buf_view.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
+        buf_len = buf_view.size
 
         with self._lock:
             res = self._lib.process_image_memory(c_buf, buf_len, score_thresh, nms_thresh)
