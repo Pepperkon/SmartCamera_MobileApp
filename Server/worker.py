@@ -99,7 +99,9 @@ async def process_image_worker(ctx: dict, filename: str) -> None:
             if user_id is None:
                 user = User(name="Stranger")
                 session.add(user)
-                await session.flush()  # Nadaje user.id bez przedwczesnego zapisu transakcji na kartę SD
+                await (
+                    session.flush()
+                )  # Nadaje user.id bez przedwczesnego zapisu transakcji na kartę SD
                 assert user.id is not None, "Fresh user_id cannot be None"
                 user.name = f"Stranger_{user.id}"
                 user_id = user.id
